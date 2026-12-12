@@ -1,0 +1,1029 @@
+diff --git a/v2rayN/ServiceLib/Common/OutboundInterfaceHelper.cs b/v2rayN/ServiceLib/Common/OutboundInterfaceHelper.cs
+new file mode 100644
+index 00000000..1ec9b136
+--- /dev/null
++++ b/v2rayN/ServiceLib/Common/OutboundInterfaceHelper.cs
+@@ -0,0 +1,50 @@
++namespace ServiceLib.Common;
++
++/// <summary>
++/// Outbound Interface: the adapter name is stored, its current IPv4 address is resolved when needed.
++/// Values saved by older builds (a plain IP address) are still accepted.
++/// </summary>
++public static class OutboundInterfaceHelper
++{
++    public static List<(string Name, string Ip)> GetAdapters()
++    {
++        var result = new List<(string Name, string Ip)>();
++        try
++        {
++            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
++            {
++                if (nic.OperationalStatus != OperationalStatus.Up
++                    || nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
++                {
++                    continue;
++                }
++                var address = nic.GetIPProperties().UnicastAddresses
++                    .FirstOrDefault(t => t.Address.AddressFamily == AddressFamily.InterNetwork);
++                if (address != null)
++                {
++                    result.Add((nic.Name, address.Address.ToString()));
++                }
++            }
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog("OutboundInterfaceHelper", ex);
++        }
++        return result;
++    }
++
++    /// <summary>Returns null when nothing is selected or the adapter is not available.</summary>
++    public static string? ResolveIp(string? saved)
++    {
++        if (saved.IsNullOrEmpty())
++        {
++            return null;
++        }
++        var match = GetAdapters().FirstOrDefault(t => t.Name == saved || t.Ip == saved);
++        if (match.Ip == null)
++        {
++            Logging.SaveLog($"Outbound Interface '{saved}' is not available, using the system default");
++        }
++        return match.Ip;
++    }
++}
+diff --git a/v2rayN/ServiceLib/Enums/EServerColName.cs b/v2rayN/ServiceLib/Enums/EServerColName.cs
+index 8800cdf6..15aceb81 100644
+--- a/v2rayN/ServiceLib/Enums/EServerColName.cs
++++ b/v2rayN/ServiceLib/Enums/EServerColName.cs
+@@ -17,5 +17,7 @@ public enum EServerColName
+     TodayDown,
+     TodayUp,
+     TotalDown,
+-    TotalUp
++    TotalUp,
++
++    AutoSwitchOrder
+ }
+diff --git a/v2rayN/ServiceLib/Events/AppEvents.cs b/v2rayN/ServiceLib/Events/AppEvents.cs
+index 64a4521b..5339ec5b 100644
+--- a/v2rayN/ServiceLib/Events/AppEvents.cs
++++ b/v2rayN/ServiceLib/Events/AppEvents.cs
+@@ -14,4 +14,7 @@ public static class AppEvents
+     public static readonly EventChannel<bool> ShutdownRequested = new();
+ 
+     public static readonly EventChannel<ESysProxyType> SysProxyChangeRequested = new();
++
++    public static readonly EventChannel<RxVoid> AutoSwitchSwitched = new();
++    public static readonly EventChannel<RxVoid> AutoSwitchStateChanged = new();
+ }
+diff --git a/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs b/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs
+index c1300053..c3ca7832 100644
+--- a/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs
++++ b/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs
+@@ -72,6 +72,7 @@ public static class CoreConfigHandler
+             }
+             File.Copy(addressFileName, fileName);
+             File.SetAttributes(fileName, FileAttributes.Normal); //Copy will keep the attributes of addressFileName, so we need to add write permissions to fileName just in case of addressFileName is a read-only file.
++            await ApplyOutboundInterface(fileName);
+ 
+             //check again
+             if (!File.Exists(fileName))
+@@ -94,6 +95,46 @@ public static class CoreConfigHandler
+         }
+     }
+ 
++    //Adds sendThrough to the proxy outbounds of a custom Xray JSON config. Other formats stay untouched.
++    private static async Task ApplyOutboundInterface(string fileName)
++    {
++        var ip = OutboundInterfaceHelper.ResolveIp(ConfigTextHandler.Config.CoreBasicItem.OutboundInterface);
++        if (ip == null)
++        {
++            return;
++        }
++        try
++        {
++            if (JsonNode.Parse(await File.ReadAllTextAsync(fileName)) is not JsonObject root
++                || root["outbounds"] is not JsonArray outbounds)
++            {
++                return;
++            }
++            var changed = false;
++            foreach (var outbound in outbounds.OfType<JsonObject>())
++            {
++                //sing-box outbounds have no "protocol" and reject unknown fields
++                var protocol = outbound["protocol"]?.ToString();
++                if (protocol is null or "freedom" or "blackhole" or "dns" or "loopback"
++                    || outbound["streamSettings"]?["sockopt"]?["dialerProxy"] != null)
++                {
++                    continue;
++                }
++                outbound["sendThrough"] = ip;
++                changed = true;
++            }
++            if (changed)
++            {
++                await File.WriteAllTextAsync(fileName, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
++            }
++        }
++        catch (Exception ex)
++        {
++            //Not JSON (for example YAML): keep the file as it is
++            Logging.SaveLog(_tag, ex);
++        }
++    }
++
+     public static async Task<RetResult> GenerateClientSpeedtestConfig(Config config, string fileName, List<ServerTestItem> selecteds, ECoreType coreType)
+     {
+         var result = new RetResult();
+diff --git a/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs b/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
+index 315613aa..3fc94c19 100644
+--- a/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
++++ b/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
+@@ -818,6 +818,7 @@ public static class ConfigDbHandler
+                               Speed = t33?.Speed ?? 0,
+                               Sort = t33?.Sort ?? 0,
+                               IpInfo = t33?.IpInfo ?? string.Empty,
++                              AutoSwitchOrder = t33?.AutoSwitchOrder ?? 0,
+                               TodayDown = (t22?.TodayDown ?? 0).ToString("D16"),
+                               TodayUp = (t22?.TodayUp ?? 0).ToString("D16"),
+                               TotalDown = (t22?.TotalDown ?? 0).ToString("D16"),
+@@ -844,6 +845,7 @@ public static class ConfigDbHandler
+                 EServerColName.TodayUp => lstProfile.OrderBy(t => t.TodayUp).ToList(),
+                 EServerColName.TotalDown => lstProfile.OrderBy(t => t.TotalDown).ToList(),
+                 EServerColName.TotalUp => lstProfile.OrderBy(t => t.TotalUp).ToList(),
++                EServerColName.AutoSwitchOrder => lstProfile.OrderBy(t => t.AutoSwitchOrder == 0).ThenBy(t => t.AutoSwitchOrder).ToList(),
+                 _ => lstProfile
+             };
+         }
+@@ -865,6 +867,7 @@ public static class ConfigDbHandler
+                 EServerColName.TodayUp => lstProfile.OrderByDescending(t => t.TodayUp).ToList(),
+                 EServerColName.TotalDown => lstProfile.OrderByDescending(t => t.TotalDown).ToList(),
+                 EServerColName.TotalUp => lstProfile.OrderByDescending(t => t.TotalUp).ToList(),
++                EServerColName.AutoSwitchOrder => lstProfile.OrderBy(t => t.AutoSwitchOrder == 0).ThenByDescending(t => t.AutoSwitchOrder).ToList(),
+                 _ => lstProfile
+             };
+         }
+@@ -1965,6 +1968,28 @@ public static class ConfigDbHandler
+             await RemoveServers(lstOriSub.Where(item => item.IsSub).ToList());
+         }
+ 
++        //Keep the Auto Switch settings: updated servers get new IDs
++        if (counter > 0 && lstOriSub is { Count: > 0 })
++        {
++            var oldIds = lstOriSub.Select(t => t.IndexId).ToHashSet();
++            var lstNew = (await ConfigDbQuery.ProfileItems(subid)).Where(t => !oldIds.Contains(t.IndexId)).ToList();
++            foreach (var old in lstOriSub.Where(t => t.IsSub))
++            {
++                var (enabled, _, duration) = ProfileExManager.Instance.GetAutoSwitch(old.IndexId);
++                if (!enabled && duration == 0)
++                {
++                    continue;
++                }
++                var match = FindMatchedProfileItem(lstNew, old);
++                if (match != null)
++                {
++                    lstNew.Remove(match);
++                    ProfileExManager.Instance.TransferAutoSwitch(old.IndexId, match.IndexId);
++                }
++            }
++            await ProfileExManager.Instance.SaveTo();
++        }
++
+         //Select active node
+         if (activeProfile != null)
+         {
+diff --git a/v2rayN/ServiceLib/Handler/Data/ConfigTextHandler.cs b/v2rayN/ServiceLib/Handler/Data/ConfigTextHandler.cs
+index 98ff314a..7631ddd2 100644
+--- a/v2rayN/ServiceLib/Handler/Data/ConfigTextHandler.cs
++++ b/v2rayN/ServiceLib/Handler/Data/ConfigTextHandler.cs
+@@ -197,6 +197,7 @@ public static class ConfigTextHandler
+         config.SystemProxyItem ??= new();
+         config.WebDavItem ??= new();
+         config.CheckUpdateItem ??= new();
++        config.AutoSwitchItem ??= new();
+         config.Fragment4RayItem ??= new()
+         {
+             Packets = "tlshello",
+diff --git a/v2rayN/ServiceLib/Manager/AutoSwitchManager.cs b/v2rayN/ServiceLib/Manager/AutoSwitchManager.cs
+new file mode 100644
+index 00000000..be13ca32
+--- /dev/null
++++ b/v2rayN/ServiceLib/Manager/AutoSwitchManager.cs
+@@ -0,0 +1,129 @@
++namespace ServiceLib.Manager;
++
++/// <summary>
++/// Rotates the active server through the profiles ticked in the "Auto" column, following the
++/// "Order" column. Each profile stays active for its "Secs" value, or for the default set in
++/// the status bar when "Secs" is 0.
++/// </summary>
++public class AutoSwitchManager
++{
++    private static readonly Lazy<AutoSwitchManager> _instance = new(() => new());
++    public static AutoSwitchManager Instance => _instance.Value;
++
++    private static readonly string _tag = "AutoSwitchManager";
++
++    private System.Timers.Timer? _timer;
++    private int _currentIndex = -1;
++    private DateTime _slotExpiry = DateTime.MinValue;
++    private int _busy;
++
++    private static Config Config => ConfigTextHandler.Config;
++
++    public bool IsEnabled => Config.AutoSwitchItem?.Enabled == true;
++
++    public int DefaultSeconds => Config.AutoSwitchItem?.IntervalSeconds is > 0 and var s ? s : 30;
++
++    /// <summary>Resumes the rotation if it was left enabled in the previous session.</summary>
++    public async Task Init()
++    {
++        if (IsEnabled)
++        {
++            await SetEnabled(true);
++        }
++    }
++
++    public async Task SetEnabled(bool enabled)
++    {
++        if (enabled && ProfileExManager.Instance.GetAutoSwitchRotation().Count == 0)
++        {
++            NoticeManager.Instance.Enqueue("Auto Switch: no servers are selected in the Auto column");
++            enabled = false;
++        }
++
++        Config.AutoSwitchItem.Enabled = enabled;
++        StopTimer();
++        if (enabled)
++        {
++            _currentIndex = -1;
++            _slotExpiry = DateTime.UtcNow;
++            _timer = new System.Timers.Timer(1000) { AutoReset = true };
++            _timer.Elapsed += async (_, _) => await OnTick();
++            _timer.Start();
++        }
++
++        await ConfigTextHandler.SaveConfig();
++        AppEvents.AutoSwitchStateChanged.Publish();
++    }
++
++    public async Task SetDefaultSeconds(int seconds)
++    {
++        if (seconds <= 0 || Config.AutoSwitchItem.IntervalSeconds == seconds)
++        {
++            return;
++        }
++        Config.AutoSwitchItem.IntervalSeconds = seconds;
++        await ConfigTextHandler.SaveConfig();
++    }
++
++    private void StopTimer()
++    {
++        _timer?.Stop();
++        _timer?.Dispose();
++        _timer = null;
++    }
++
++    private async Task OnTick()
++    {
++        if (DateTime.UtcNow < _slotExpiry || Interlocked.Exchange(ref _busy, 1) == 1)
++        {
++            return;
++        }
++        try
++        {
++            await SwitchToNext();
++        }
++        catch (Exception ex)
++        {
++            Logging.SaveLog(_tag, ex);
++        }
++        finally
++        {
++            Interlocked.Exchange(ref _busy, 0);
++        }
++    }
++
++    private async Task SwitchToNext()
++    {
++        while (IsEnabled)
++        {
++            var rotation = ProfileExManager.Instance.GetAutoSwitchRotation();
++            if (rotation.Count == 0)
++            {
++                await SetEnabled(false);
++                return;
++            }
++
++            var nextIndex = (_currentIndex + 1) % rotation.Count;
++            var indexId = rotation[nextIndex].IndexId;
++            var item = await ConfigDbQuery.GetProfileItem(indexId);
++            if (item is null)
++            {
++                // Deleted profile: drop it and take the next one right away.
++                ProfileExManager.Instance.SetAutoSwitchEnabled(indexId, false);
++                await ProfileExManager.Instance.SaveTo();
++                continue;
++            }
++
++            _currentIndex = nextIndex;
++            var seconds = rotation[nextIndex].AutoSwitchDuration is > 0 and var s ? s : DefaultSeconds;
++            _slotExpiry = DateTime.UtcNow.AddSeconds(seconds);
++
++            if (indexId != Config.IndexId && await ConfigTextHandler.SetDefaultServerIndex(indexId) == 0)
++            {
++                Logging.SaveLog($"{_tag} - switched to: {item.GetSummary()} ({seconds}s)");
++                AppEvents.AutoSwitchSwitched.Publish();
++            }
++            return;
++        }
++    }
++}
+diff --git a/v2rayN/ServiceLib/Manager/ProfileExManager.cs b/v2rayN/ServiceLib/Manager/ProfileExManager.cs
+index 1c361716..9beba5fc 100644
+--- a/v2rayN/ServiceLib/Manager/ProfileExManager.cs
++++ b/v2rayN/ServiceLib/Manager/ProfileExManager.cs
+@@ -191,4 +191,81 @@ public class ProfileExManager
+     {
+         return _maxSort;
+     }
++
++    #region Auto Switch
++
++    public List<ProfileExItem> GetAutoSwitchRotation()
++    {
++        return _dicProfileEx.Values
++            .Where(t => t.AutoSwitchEnabled)
++            .OrderBy(t => t.AutoSwitchOrder)
++            .ThenBy(t => t.IndexId)
++            .ToList();
++    }
++
++    public (bool Enabled, int Order, int Duration) GetAutoSwitch(string indexId)
++    {
++        return _dicProfileEx.TryGetValue(indexId, out var item)
++            ? (item.AutoSwitchEnabled, item.AutoSwitchOrder, item.AutoSwitchDuration)
++            : (false, 0, 0);
++    }
++
++    public void SetAutoSwitchEnabled(string indexId, bool enabled)
++    {
++        SetAutoSwitchOrder(indexId, enabled ? int.MaxValue : 0);
++    }
++
++    /// <summary>
++    /// Puts the profile at the given 1-based position and renumbers the rest. 0 removes it.
++    /// </summary>
++    public void SetAutoSwitchOrder(string indexId, int order)
++    {
++        var target = GetProfileExItem(indexId);
++        var rotation = GetAutoSwitchRotation();
++        rotation.Remove(target);
++
++        target.AutoSwitchEnabled = order > 0;
++        if (order > 0)
++        {
++            rotation.Insert(Math.Min(order - 1, rotation.Count), target);
++        }
++        else
++        {
++            target.AutoSwitchOrder = 0;
++        }
++        IndexIdEnqueue(indexId);
++
++        for (var i = 0; i < rotation.Count; i++)
++        {
++            if (rotation[i].AutoSwitchOrder != i + 1)
++            {
++                rotation[i].AutoSwitchOrder = i + 1;
++                IndexIdEnqueue(rotation[i].IndexId);
++            }
++        }
++    }
++
++    public void SetAutoSwitchDuration(string indexId, int seconds)
++    {
++        GetProfileExItem(indexId).AutoSwitchDuration = Math.Max(0, seconds);
++        IndexIdEnqueue(indexId);
++    }
++
++    /// <summary>Moves the settings to the replacement profile after a subscription update.</summary>
++    public void TransferAutoSwitch(string fromIndexId, string toIndexId)
++    {
++        var from = GetProfileExItem(fromIndexId);
++        var to = GetProfileExItem(toIndexId);
++
++        to.AutoSwitchEnabled = from.AutoSwitchEnabled;
++        to.AutoSwitchOrder = from.AutoSwitchOrder;
++        to.AutoSwitchDuration = from.AutoSwitchDuration;
++        from.AutoSwitchEnabled = false;
++        from.AutoSwitchOrder = 0;
++        from.AutoSwitchDuration = 0;
++        IndexIdEnqueue(fromIndexId);
++        IndexIdEnqueue(toIndexId);
++    }
++
++    #endregion Auto Switch
+ }
+diff --git a/v2rayN/ServiceLib/Models/Configs/Config.cs b/v2rayN/ServiceLib/Models/Configs/Config.cs
+index 35d29b06..a49581a6 100644
+--- a/v2rayN/ServiceLib/Models/Configs/Config.cs
++++ b/v2rayN/ServiceLib/Models/Configs/Config.cs
+@@ -17,6 +17,7 @@ public class Config
+     public ConstItem ConstItem { get; set; }
+     public CoreBasicItem CoreBasicItem { get; set; }
+     public Fragment4RayItem? Fragment4RayItem { get; set; }
++    public AutoSwitchItem AutoSwitchItem { get; set; }
+     public GrpcItem GrpcItem { get; set; }
+     public GUIItem GuiItem { get; set; }
+     public HappyEyeballs4RayItem HappyEyeballs4RayItem { get; set; }
+diff --git a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
+index 78117529..87e0fb6a 100644
+--- a/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
++++ b/v2rayN/ServiceLib/Models/Configs/ConfigItems.cs
+@@ -14,6 +14,8 @@ public class CoreBasicItem
+ 
+     public string? BindInterface { get; set; }
+ 
++    public string? OutboundInterface { get; set; }
++
+     public bool EnableFragment { get; set; }
+ 
+     public bool EnableFinalFragment { get; set; }
+@@ -81,6 +83,14 @@ public class MsgUIItem
+     public bool? AutoRefresh { get; set; }
+ }
+ 
++public class AutoSwitchItem
++{
++    public bool Enabled { get; set; }
++
++    //Default seconds for profiles without their own value
++    public int IntervalSeconds { get; set; } = 30;
++}
++
+ public class UIItem
+ {
+     public bool EnableAutoAdjustMainLvColWidth { get; set; }
+diff --git a/v2rayN/ServiceLib/Models/Dto/ProfileItemModel.cs b/v2rayN/ServiceLib/Models/Dto/ProfileItemModel.cs
+index e9e71ee2..43808b0b 100644
+--- a/v2rayN/ServiceLib/Models/Dto/ProfileItemModel.cs
++++ b/v2rayN/ServiceLib/Models/Dto/ProfileItemModel.cs
+@@ -40,6 +40,15 @@ public partial class ProfileItemModel : ReactiveObject
+     [Reactive]
+     public partial string TotalDown { get; set; }
+ 
++    [Reactive]
++    public partial bool AutoSwitchEnabled { get; set; }
++
++    [Reactive]
++    public partial int AutoSwitchOrder { get; set; }
++
++    [Reactive]
++    public partial int AutoSwitchDuration { get; set; }
++
+     public string GetSummary()
+     {
+         var summary = $"[{ConfigType}] {Remarks}";
+diff --git a/v2rayN/ServiceLib/Models/Entities/ProfileExItem.cs b/v2rayN/ServiceLib/Models/Entities/ProfileExItem.cs
+index 6f8d9f22..7bdc10b3 100644
+--- a/v2rayN/ServiceLib/Models/Entities/ProfileExItem.cs
++++ b/v2rayN/ServiceLib/Models/Entities/ProfileExItem.cs
+@@ -10,4 +10,9 @@ public class ProfileExItem
+     public int Sort { get; set; }
+     public string? Message { get; set; }
+     public string? IpInfo { get; set; }
++    public bool AutoSwitchEnabled { get; set; }
++    public int AutoSwitchOrder { get; set; }
++
++    //0 = use the default from the status bar
++    public int AutoSwitchDuration { get; set; }
+ }
+diff --git a/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs b/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs
+index 87b54a08..829be84e 100644
+--- a/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs
++++ b/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs
+@@ -100,6 +100,11 @@ public partial class CoreConfigV2rayService
+                 }
+             }
+ 
++            if (!_config.CoreBasicItem.OutboundInterface.IsNullOrEmpty() && !outbound.sendThrough.IsNullOrEmpty())
++            {
++                customOutboundDialingObj["sendThrough"] ??= outbound.sendThrough;
++            }
++
+             var index = coreConfigOutboundsNode
+                 .Select((node, idx) => new { node, idx })
+                 .FirstOrDefault(x => x.node?["tag"]?.ToString() == outboundTag)?.idx ?? -1;
+@@ -299,7 +304,9 @@ public partial class CoreConfigV2rayService
+ 
+     private void ApplyOutboundSendThrough()
+     {
+-        var sendThrough = _config.CoreBasicItem.SendThrough?.TrimEx();
++        //The status bar Outbound Interface overrides the SendThrough setting
++        var sendThrough = OutboundInterfaceHelper.ResolveIp(_config.CoreBasicItem.OutboundInterface)
++                          ?? _config.CoreBasicItem.SendThrough?.TrimEx();
+         if (sendThrough.IsNullOrEmpty())
+         {
+             return;
+diff --git a/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs b/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs
+index a676fb1a..bee82db0 100644
+--- a/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs
++++ b/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs
+@@ -271,6 +271,15 @@ public partial class MainWindowViewModel : MyReactiveObject
+             .ObserveOn(RxSchedulers.MainThreadScheduler)
+             .Subscribe(bl => BlNewUpdate = bl);
+ 
++        AppEvents.AutoSwitchSwitched
++            .AsObservable()
++            .ObserveOn(RxSchedulers.MainThreadScheduler)
++            .SubscribeAsync(async _ =>
++            {
++                await ProfilesViewModel.RefreshServers();
++                await Reload();
++            });
++
+         #endregion AppEvents
+ 
+         ProfilesViewModel.RefreshServersRequested
+@@ -342,6 +351,7 @@ public partial class MainWindowViewModel : MyReactiveObject
+         await RefreshServersDispatcherAsync();
+ 
+         await Reload();
++        await AutoSwitchManager.Instance.Init();
+     }
+ 
+     #endregion Init
+diff --git a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
+index 39533a7e..3ad72a43 100644
+--- a/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
++++ b/v2rayN/ServiceLib/ViewModels/ProfilesViewModel.cs
+@@ -19,6 +19,7 @@ public partial class ProfilesViewModel : MyReactiveObject
+     private readonly Dictionary<string, bool> _dicHeaderSort = new();
+     private SpeedtestService? _speedtestService;
+     private string? _pendingSelectIndexId;
++    private bool _autoSwitchSyncing;
+ 
+     #endregion private prop
+ 
+@@ -432,12 +433,60 @@ public partial class ProfilesViewModel : MyReactiveObject
+                         TodayDown = t22 == null ? "" : Utils.HumanFy(t22.TodayDown),
+                         TodayUp = t22 == null ? "" : Utils.HumanFy(t22.TodayUp),
+                         TotalDown = t22 == null ? "" : Utils.HumanFy(t22.TotalDown),
+-                        TotalUp = t22 == null ? "" : Utils.HumanFy(t22.TotalUp)
++                        TotalUp = t22 == null ? "" : Utils.HumanFy(t22.TotalUp),
++                        AutoSwitchEnabled = t33?.AutoSwitchEnabled ?? false,
++                        AutoSwitchOrder = t33?.AutoSwitchOrder ?? 0,
++                        AutoSwitchDuration = t33?.AutoSwitchDuration ?? 0
+                     }).OrderBy(t => t.Sort).ToList();
+ 
++        //Subscribed after the values are set, so only user edits are handled
++        lstModel.ForEach(t => t.PropertyChanged += OnAutoSwitchCellChanged);
++
+         return lstModel;
+     }
+ 
++    private async void OnAutoSwitchCellChanged(object? sender, PropertyChangedEventArgs e)
++    {
++        if (_autoSwitchSyncing || sender is not ProfileItemModel item || item.IndexId.IsNullOrEmpty())
++        {
++            return;
++        }
++
++        var manager = ProfileExManager.Instance;
++        switch (e.PropertyName)
++        {
++            case nameof(ProfileItemModel.AutoSwitchEnabled):
++                manager.SetAutoSwitchEnabled(item.IndexId, item.AutoSwitchEnabled);
++                break;
++
++            case nameof(ProfileItemModel.AutoSwitchOrder):
++                manager.SetAutoSwitchOrder(item.IndexId, item.AutoSwitchOrder);
++                break;
++
++            case nameof(ProfileItemModel.AutoSwitchDuration):
++                manager.SetAutoSwitchDuration(item.IndexId, item.AutoSwitchDuration);
++                break;
++
++            default:
++                return;
++        }
++
++        //Show the renumbered values without reloading the list
++        _autoSwitchSyncing = true;
++        try
++        {
++            foreach (var row in ProfileItems)
++            {
++                (row.AutoSwitchEnabled, row.AutoSwitchOrder, row.AutoSwitchDuration) = manager.GetAutoSwitch(row.IndexId);
++            }
++        }
++        finally
++        {
++            _autoSwitchSyncing = false;
++        }
++        await manager.SaveTo();
++    }
++
+     #endregion Servers && Groups
+ 
+     #region Add Servers
+@@ -517,6 +566,8 @@ public partial class ProfilesViewModel : MyReactiveObject
+         var exists = lstSelected.Exists(t => t.IndexId == _config.IndexId);
+ 
+         await ConfigDbHandler.RemoveServers(lstSelected);
++        lstSelected.ForEach(t => ProfileExManager.Instance.SetAutoSwitchEnabled(t.IndexId, false));
++        await ProfileExManager.Instance.SaveTo();
+         NoticeManager.Instance.Enqueue(ResUI.OperationSuccess);
+         if (lstSelected.Count == ProfileItems.Count)
+         {
+diff --git a/v2rayN/ServiceLib/ViewModels/StatusBarViewModel.cs b/v2rayN/ServiceLib/ViewModels/StatusBarViewModel.cs
+index 7848ae50..2d37a1fb 100644
+--- a/v2rayN/ServiceLib/ViewModels/StatusBarViewModel.cs
++++ b/v2rayN/ServiceLib/ViewModels/StatusBarViewModel.cs
+@@ -89,6 +89,17 @@ public partial class StatusBarViewModel : MyReactiveObject
+     [Reactive]
+     public partial bool BlIsNonWindows { get; set; }
+ 
++    public BulkObservableCollection<ComboItem> OutboundInterfaces { get; } = [];
++
++    [Reactive]
++    public partial ComboItem SelectedOutboundInterface { get; set; }
++
++    [Reactive]
++    public partial bool AutoSwitchEnabled { get; set; }
++
++    [Reactive]
++    public partial string AutoSwitchSeconds { get; set; }
++
+     #endregion UI
+ 
+     public StatusBarViewModel()
+@@ -108,8 +119,29 @@ public partial class StatusBarViewModel : MyReactiveObject
+             _config.TunModeItem.EnableTun = EnableTun = false;
+         }
+ 
++        InitOutboundInterfaces();
++        AutoSwitchEnabled = AutoSwitchManager.Instance.IsEnabled;
++        AutoSwitchSeconds = AutoSwitchManager.Instance.DefaultSeconds.ToString();
++
+         #region WhenAnyValue && ReactiveCommand
+ 
++        this.WhenAnyValue(x => x.SelectedOutboundInterface)
++            .Where(y => y != null)
++            .SubscribeAsync(async _ => await OutboundInterfaceSelectedChanged());
++
++        this.WhenAnyValue(x => x.AutoSwitchEnabled)
++            .Where(y => y != AutoSwitchManager.Instance.IsEnabled)
++            .SubscribeAsync(async _ => await AutoSwitchManager.Instance.SetEnabled(AutoSwitchEnabled));
++
++        this.WhenAnyValue(x => x.AutoSwitchSeconds)
++            .SubscribeAsync(async _ =>
++            {
++                if (int.TryParse(AutoSwitchSeconds, out var seconds))
++                {
++                    await AutoSwitchManager.Instance.SetDefaultSeconds(seconds);
++                }
++            });
++
+         this.WhenAnyValue(x => x.SelectedRouting)
+             .Where(y => y != null && !y.Remarks.IsNullOrEmpty())
+             .SubscribeAsync(async _ => await RoutingSelectedChangedAsync());
+@@ -192,6 +224,11 @@ public partial class StatusBarViewModel : MyReactiveObject
+             .ObserveOn(RxSchedulers.MainThreadScheduler)
+             .SubscribeAsync(async result => await SetListenerType(result));
+ 
++        AppEvents.AutoSwitchStateChanged
++            .AsObservable()
++            .ObserveOn(RxSchedulers.MainThreadScheduler)
++            .Subscribe(_ => AutoSwitchEnabled = AutoSwitchManager.Instance.IsEnabled);
++
+         #endregion AppEvents
+ 
+         _ = Init();
+@@ -206,6 +243,44 @@ public partial class StatusBarViewModel : MyReactiveObject
+         await ChangeSystemProxyAsync(_config.SystemProxyItem.SysProxyType, false);
+     }
+ 
++    private void InitOutboundInterfaces()
++    {
++        var items = new List<ComboItem> { new() { ID = string.Empty, Text = "Auto (Default)" } };
++        var adapters = OutboundInterfaceHelper.GetAdapters();
++        items.AddRange(adapters.Select(t => new ComboItem { ID = t.Name, Text = $"{t.Name} \u2014 {t.Ip}" }));
++
++        var saved = _config.CoreBasicItem.OutboundInterface ?? string.Empty;
++        //Older builds saved the IP address: convert it to the adapter name
++        var byIp = adapters.FirstOrDefault(t => t.Ip == saved);
++        if (byIp.Name != null)
++        {
++            _config.CoreBasicItem.OutboundInterface = saved = byIp.Name;
++        }
++
++        var selected = items.FirstOrDefault(t => t.ID == saved);
++        if (selected == null)
++        {
++            //Keep the choice while the adapter is disconnected
++            selected = new ComboItem { ID = saved, Text = $"{saved} (unavailable)" };
++            items.Add(selected);
++        }
++
++        OutboundInterfaces.ReplaceRange(items);
++        SelectedOutboundInterface = selected;
++    }
++
++    private async Task OutboundInterfaceSelectedChanged()
++    {
++        var value = SelectedOutboundInterface.ID ?? string.Empty;
++        if ((_config.CoreBasicItem.OutboundInterface ?? string.Empty) == value)
++        {
++            return;
++        }
++        _config.CoreBasicItem.OutboundInterface = value;
++        await ConfigTextHandler.SaveConfig();
++        ReloadRequested.Publish();
++    }
++
+     private async Task CopyProxyCmdToClipboard()
+     {
+         var cmd = Utils.IsWindows() ? "set" : "export";
+diff --git a/v2rayN/v2rayN.Windows/Base/DataGridColumnEx.cs b/v2rayN/v2rayN.Windows/Base/DataGridColumnEx.cs
+new file mode 100644
+index 00000000..dba6ca71
+--- /dev/null
++++ b/v2rayN/v2rayN.Windows/Base/DataGridColumnEx.cs
+@@ -0,0 +1,16 @@
++using System.Windows.Controls;
++
++namespace v2rayN.Base;
++
++/// <summary>ExName for columns that are not MyDGTextColumn (template columns).</summary>
++public static class DataGridColumnEx
++{
++    public static readonly DependencyProperty ExNameProperty =
++        DependencyProperty.RegisterAttached("ExName", typeof(string), typeof(DataGridColumnEx), new PropertyMetadata(string.Empty));
++
++    public static string GetExName(DependencyObject obj) => (string)obj.GetValue(ExNameProperty);
++
++    public static void SetExName(DependencyObject obj, string value) => obj.SetValue(ExNameProperty, value);
++
++    public static string NameOf(DataGridColumn column) => column is MyDGTextColumn text ? text.ExName : GetExName(column);
++}
+diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
+index 59df1798..0bb11975 100644
+--- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
++++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml
+@@ -285,6 +285,55 @@
+                     </Style>
+                 </DataGrid.Resources>
+                 <DataGrid.Columns>
++                    <DataGridTemplateColumn
++                        x:Name="colAutoSwitch"
++                        Width="40"
++                        base:DataGridColumnEx.ExName="colAutoSwitch"
++                        Header="Auto">
++                        <DataGridTemplateColumn.HeaderStyle>
++                            <Style BasedOn="{StaticResource MaterialDesignDataGridColumnHeader}" TargetType="DataGridColumnHeader">
++                                <Setter Property="ToolTip" Value="Include in the Auto Switch rotation" />
++                            </Style>
++                        </DataGridTemplateColumn.HeaderStyle>
++                        <DataGridTemplateColumn.CellTemplate>
++                            <DataTemplate>
++                                <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center" IsChecked="{Binding AutoSwitchEnabled, UpdateSourceTrigger=PropertyChanged}" />
++                            </DataTemplate>
++                        </DataGridTemplateColumn.CellTemplate>
++                    </DataGridTemplateColumn>
++                    <DataGridTemplateColumn
++                        x:Name="colAutoSwitchOrder"
++                        Width="55"
++                        base:DataGridColumnEx.ExName="AutoSwitchOrder"
++                        Header="Order">
++                        <DataGridTemplateColumn.HeaderStyle>
++                            <Style BasedOn="{StaticResource MaterialDesignDataGridColumnHeader}" TargetType="DataGridColumnHeader">
++                                <Setter Property="ToolTip" Value="Position in the rotation. 0 removes it." />
++                                <EventSetter Event="Click" Handler="LstProfiles_ColumnHeader_Click" />
++                            </Style>
++                        </DataGridTemplateColumn.HeaderStyle>
++                        <DataGridTemplateColumn.CellTemplate>
++                            <DataTemplate>
++                                <TextBox BorderThickness="0" HorizontalContentAlignment="Right" Text="{Binding AutoSwitchOrder, UpdateSourceTrigger=LostFocus}" />
++                            </DataTemplate>
++                        </DataGridTemplateColumn.CellTemplate>
++                    </DataGridTemplateColumn>
++                    <DataGridTemplateColumn
++                        x:Name="colAutoSwitchDuration"
++                        Width="60"
++                        base:DataGridColumnEx.ExName="AutoSwitchDuration"
++                        Header="Secs">
++                        <DataGridTemplateColumn.HeaderStyle>
++                            <Style BasedOn="{StaticResource MaterialDesignDataGridColumnHeader}" TargetType="DataGridColumnHeader">
++                                <Setter Property="ToolTip" Value="Seconds to stay on this config. 0 = default from the status bar." />
++                            </Style>
++                        </DataGridTemplateColumn.HeaderStyle>
++                        <DataGridTemplateColumn.CellTemplate>
++                            <DataTemplate>
++                                <TextBox BorderThickness="0" HorizontalContentAlignment="Right" Text="{Binding AutoSwitchDuration, UpdateSourceTrigger=LostFocus}" />
++                            </DataTemplate>
++                        </DataGridTemplateColumn.CellTemplate>
++                    </DataGridTemplateColumn>
+                     <base:MyDGTextColumn
+                         Width="80"
+                         Binding="{Binding ConfigType}"
+diff --git a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
+index aa6cccc5..69aed645 100644
+--- a/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
++++ b/v2rayN/v2rayN.Windows/Views/ProfilesView.xaml.cs
+@@ -153,6 +153,13 @@ public partial class ProfilesView
+         });
+ 
+         RestoreUI();
++
++        //Save the column order as soon as the user moves a column
++        lstProfiles.ColumnReordered += async (_, _) =>
++        {
++            StorageUI();
++            await ConfigTextHandler.SaveConfig();
++        };
+     }
+ 
+     #region Event
+@@ -192,6 +199,12 @@ public partial class ProfilesView
+ 
+     private void LstProfiles_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+     {
++        //Double click inside the Order/Secs boxes only selects text
++        if (e.OriginalSource is DependencyObject source && FindAncestor<System.Windows.Controls.TextBox>(source) != null)
++        {
++            return;
++        }
++
+         if (_config.UiItem.DoubleClick2Activate)
+         {
+             ViewModel?.SetDefaultServer();
+@@ -204,12 +217,12 @@ public partial class ProfilesView
+ 
+     private void LstProfiles_ColumnHeader_Click(object sender, RoutedEventArgs e)
+     {
+-        if (sender is not DataGridColumnHeader colHeader || colHeader.TabIndex < 0 || colHeader.Column == null)
++        if (sender is not DataGridColumnHeader colHeader || colHeader.Column == null)
+         {
+             return;
+         }
+ 
+-        var colName = ((MyDGTextColumn)colHeader.Column).ExName;
++        var colName = DataGridColumnEx.NameOf(colHeader.Column);
+         ViewModel?.SortServer(colName);
+     }
+ 
+@@ -220,6 +233,12 @@ public partial class ProfilesView
+ 
+     private void LstProfiles_PreviewKeyDown(object sender, KeyEventArgs e)
+     {
++        //Keys typed in the Order/Secs boxes must not run row commands (Delete, Ctrl+A...)
++        if (e.OriginalSource is System.Windows.Controls.TextBox)
++        {
++            return;
++        }
++
+         if (Keyboard.IsKeyDown(Key.LeftCtrl) || Keyboard.IsKeyDown(Key.RightCtrl))
+         {
+             switch (e.Key)
+@@ -334,9 +353,9 @@ public partial class ProfilesView
+             var displayIndex = 0;
+             foreach (var item in lvColumnItem)
+             {
+-                foreach (var item2 in lstProfiles.Columns.Cast<MyDGTextColumn>())
++                foreach (var item2 in lstProfiles.Columns)
+                 {
+-                    if (item2.ExName == item.Name)
++                    if (DataGridColumnEx.NameOf(item2) == item.Name)
+                     {
+                         if (item.Width < 0)
+                         {
+@@ -370,11 +389,11 @@ public partial class ProfilesView
+         try
+         {
+             List<ColumnItem> lvColumnItem = [];
+-            foreach (var item2 in lstProfiles.Columns.Cast<MyDGTextColumn>())
++            foreach (var item2 in lstProfiles.Columns)
+             {
+                 lvColumnItem.Add(new()
+                 {
+-                    Name = item2.ExName,
++                    Name = DataGridColumnEx.NameOf(item2),
+                     Width = (int)(item2.Visibility == Visibility.Visible ? item2.ActualWidth : -1),
+                     Index = item2.DisplayIndex
+                 });
+diff --git a/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml b/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml
+index 1b31a1a5..d1887a9f 100644
+--- a/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml
++++ b/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml
+@@ -63,6 +63,26 @@
+                         HorizontalAlignment="Left"
+                         VerticalAlignment="Center"
+                         AutomationProperties.Name="{x:Static resx:ResUI.TbEnableTunAs}" />
++
++                    <TextBlock
++                        Margin="{StaticResource MarginLeftRight8}"
++                        VerticalAlignment="Center"
++                        Style="{StaticResource StatusbarItem}"
++                        Text="Auto Switch" />
++                    <ToggleButton
++                        x:Name="togAutoSwitch"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        AutomationProperties.Name="Auto Switch" />
++                    <TextBox
++                        x:Name="txtAutoSwitchSeconds"
++                        Width="50"
++                        Margin="{StaticResource MarginLeftRight4}"
++                        VerticalAlignment="Center"
++                        AutomationProperties.Name="Auto Switch default seconds"
++                        Style="{StaticResource DefTextBox}"
++                        ToolTip="Default seconds for configs whose Secs is 0" />
++                    <TextBlock VerticalAlignment="Center" Style="{StaticResource StatusbarItem}" Text="sec" />
+                 </StackPanel>
+ 
+                 <StackPanel
+@@ -93,6 +113,17 @@
+                         DisplayMemberPath="Remarks"
+                         FontSize="{DynamicResource StdFontSize}"
+                         Style="{StaticResource MaterialDesignFloatingHintComboBox}" />
++
++                    <ComboBox
++                        x:Name="cmbOutboundInterface"
++                        Width="180"
++                        Margin="{StaticResource MarginLeftRight8}"
++                        materialDesign:HintAssist.Hint="Outbound Interface"
++                        AutomationProperties.Name="Outbound Interface"
++                        DisplayMemberPath="Text"
++                        FontSize="{DynamicResource StdFontSize}"
++                        Style="{StaticResource MaterialDesignFloatingHintComboBox}"
++                        ToolTip="Network interface for proxy connections. Auto = Windows default." />
+                 </StackPanel>
+ 
+                 <StackPanel Margin="{StaticResource MarginLeftRight8}" VerticalAlignment="Center">
+@@ -171,6 +202,40 @@
+                         </MenuItem.Header>
+                     </MenuItem>
+                     <Separator />
++                    <MenuItem Height="Auto" AutomationProperties.Name="Outbound Interface">
++                        <MenuItem.Header>
++                            <ComboBox
++                                x:Name="cmbOutboundInterfaceTray"
++                                MaxWidth="300"
++                                materialDesign:HintAssist.Hint="Outbound Interface"
++                                AutomationProperties.Name="Outbound Interface"
++                                DisplayMemberPath="Text"
++                                FontSize="{DynamicResource StdFontSize}"
++                                Style="{StaticResource MaterialDesignFilledComboBox}" />
++                        </MenuItem.Header>
++                    </MenuItem>
++                    <MenuItem Height="Auto" AutomationProperties.Name="Auto Switch">
++                        <MenuItem.Header>
++                            <StackPanel Orientation="Horizontal">
++                                <TextBlock VerticalAlignment="Center" Text="Auto Switch" />
++                    <ToggleButton
++                        x:Name="togAutoSwitchTray"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        AutomationProperties.Name="Auto Switch" />
++                    <TextBox
++                        x:Name="txtAutoSwitchSecondsTray"
++                        Width="50"
++                        Margin="{StaticResource MarginLeftRight4}"
++                        VerticalAlignment="Center"
++                        AutomationProperties.Name="Auto Switch default seconds"
++                        Style="{StaticResource DefTextBox}"
++                        ToolTip="Default seconds for configs whose Secs is 0" />
++                    <TextBlock VerticalAlignment="Center" Text="sec" />
++                            </StackPanel>
++                        </MenuItem.Header>
++                    </MenuItem>
++                    <Separator />
+                     <MenuItem
+                         x:Name="menuAddServerViaClipboard2"
+                         Height="{StaticResource MenuItemHeight}"
+diff --git a/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml.cs b/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml.cs
+index 4300d1ae..1a4bb9db 100644
+--- a/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml.cs
++++ b/v2rayN/v2rayN.Windows/Views/StatusBarView.xaml.cs
+@@ -51,6 +51,16 @@ public partial class StatusBarView
+             this.OneWayBind(ViewModel, vm => vm.RoutingItems, v => v.cmbRoutings2.ItemsSource).DisposeWith(disposables);
+             this.Bind(ViewModel, vm => vm.SelectedRouting, v => v.cmbRoutings2.SelectedItem).DisposeWith(disposables);
+ 
++            this.OneWayBind(ViewModel, vm => vm.OutboundInterfaces, v => v.cmbOutboundInterface.ItemsSource).DisposeWith(disposables);
++            this.Bind(ViewModel, vm => vm.SelectedOutboundInterface, v => v.cmbOutboundInterface.SelectedItem).DisposeWith(disposables);
++            this.OneWayBind(ViewModel, vm => vm.OutboundInterfaces, v => v.cmbOutboundInterfaceTray.ItemsSource).DisposeWith(disposables);
++            this.Bind(ViewModel, vm => vm.SelectedOutboundInterface, v => v.cmbOutboundInterfaceTray.SelectedItem).DisposeWith(disposables);
++
++            this.Bind(ViewModel, vm => vm.AutoSwitchEnabled, v => v.togAutoSwitch.IsChecked).DisposeWith(disposables);
++            this.Bind(ViewModel, vm => vm.AutoSwitchSeconds, v => v.txtAutoSwitchSeconds.Text).DisposeWith(disposables);
++            this.Bind(ViewModel, vm => vm.AutoSwitchEnabled, v => v.togAutoSwitchTray.IsChecked).DisposeWith(disposables);
++            this.Bind(ViewModel, vm => vm.AutoSwitchSeconds, v => v.txtAutoSwitchSecondsTray.Text).DisposeWith(disposables);
++
+             ViewModel.SetClipboardDataInteraction.RegisterHandler(interaction =>
+             {
+                 var strData = interaction.Input;
